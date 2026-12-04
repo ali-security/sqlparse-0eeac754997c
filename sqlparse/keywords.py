@@ -7,6 +7,9 @@
 # the BSD License: https://opensource.org/licenses/BSD-3-Clause
 
 import re
+import threading
+from array import array
+from bisect import bisect_left
 
 from sqlparse import tokens
 
@@ -97,7 +100,76 @@ SQL_REGEX = {
     ]}
 
 FLAGS = re.IGNORECASE | re.UNICODE
-SQL_REGEX = [(re.compile(rx, FLAGS).match, tt) for rx, tt in SQL_REGEX['root']]
+
+# CVE-2023-30608 (GHSA-rrm6-wvj7-cwh2): matched by the regex engine, these
+# string-literal rules backtrack exponentially on a quote followed by a run
+# of backslashes, since `\\\\` and `[^']` both match a backslash. They are
+# kept as they are -- they tokenize both `'\\'` and `'C:\dir\'` -- and
+# matched by _QuotedLiteralMatch instead, which returns the same match in
+# linear time. Upstream's fix narrowed the regexes and broke the first form
+# (andialbrecht/sqlparse#814).
+_QUOTED_LITERALS = (r"'(''|\\\\|\\'|[^'])*'", r'"(""|\\\\|\\"|[^"])*"')
+_MATCH_ALL = re.compile(r'[\s\S]*')
+
+
+class _QuotedLiteralMatch(object):
+    """Match one of _QUOTED_LITERALS at a position, as the regex would.
+
+    The engine tries the regex's alternatives depth-first (``qq``, ``\\\\``,
+    ``\\q``, ``[^q]``, then the closing quote), and what that search returns
+    from a position depends on the position alone. It only changes at a quote
+    or a backslash, so one pass over those, from the end of the text, gives it
+    for every position: O(n) per text however many quotes the lexer tries, and
+    exactly the regex's result.
+    """
+
+    def __init__(self, regex):
+        self._quote = regex[0]
+        self._special = re.compile('[%s\\\\]' % re.escape(self._quote))
+        # Named like a bound ``Pattern.match``, so code that reads
+        # ``SQL_REGEX`` entries through ``__self__.pattern`` still works.
+        self.__self__ = re.compile(regex, FLAGS)
+        self._state = threading.local()
+
+    def __call__(self, text, pos):
+        if text[pos:pos + 1] != self._quote:
+            return None
+        state = self._state
+        if getattr(state, 'text', None) is not text:
+            state.text = text
+            state.specials, state.ends = self._search(text)
+        # From the body start, the result is the one at the next quote or
+        # backslash; with none left, the literal cannot close.
+        end = state.ends[bisect_left(state.specials, pos + 1)]
+        return _MATCH_ALL.match(text, pos, end) if end else None
+
+    def _search(self, text):
+        """Positions of the quotes and backslashes in `text`, and for each
+        one where the regex's match ends when its body starts there (0: no
+        match), plus a trailing 0 for a body start past the last one."""
+        quote = self._quote
+        specials = [m.start() for m in self._special.finditer(text)]
+        count = len(specials)
+        ends = array('l', [0]) * (count + 1)
+        for k in range(count - 1, -1, -1):
+            p = specials[k]
+            # Index of the next quote or backslash at or after p + 2.
+            two = k + 1 < count and specials[k + 1] == p + 1
+            after_two = k + 2 if two else k + 1
+            if text[p] == quote:
+                # `qq` first, else this quote closes the literal.
+                paired = two and text[p + 1] == quote and ends[after_two]
+                ends[k] = paired or p + 1
+            else:
+                # `\\\\` or `\\q`, then the backslash alone as `[^q]`.
+                ends[k] = (two and ends[after_two]) or ends[k + 1]
+        return specials, ends
+
+
+SQL_REGEX = [
+    (_QuotedLiteralMatch(rx) if rx in _QUOTED_LITERALS
+     else re.compile(rx, FLAGS).match, tt)
+    for rx, tt in SQL_REGEX['root']]
 
 KEYWORDS = {
     'ABORT': tokens.Keyword,

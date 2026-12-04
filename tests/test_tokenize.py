@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 
+import itertools
+import re
+import time
 import types
 
 import pytest
 
 import sqlparse
-from sqlparse import lexer
+from sqlparse import keywords, lexer
 from sqlparse import sql, tokens as T
 from sqlparse.compat import StringIO
 
@@ -236,3 +239,110 @@ def test_cli_commands():
     p = sqlparse.parse('\\copy')[0]
     assert len(p.tokens) == 1
     assert p.tokens[0].ttype == T.Command
+
+
+@pytest.mark.parametrize('quote', ["'", '"'])
+def test_tokenize_unterminated_string_backslashes(quote):
+    # CVE-2023-30608: a quote followed by a long run of backslashes and no
+    # closing quote caused catastrophic backtracking (ReDoS) in the string
+    # literal regular expressions.
+    s = quote + '\\' * 5000
+    tokens = list(lexer.tokenize(s))
+    assert ''.join(value for _, value in tokens) == s
+    assert not any(ttype in T.String for ttype, _ in tokens)
+
+
+@pytest.mark.parametrize('quote', ["'", '"'])
+def test_parse_unterminated_string_backslashes(quote):
+    # CVE-2023-30608
+    s = 'SELECT ' + quote + '\\' * 1000 + ' FROM foo'
+    p = sqlparse.parse(s)[0]
+    assert str(p) == s
+    assert not any(t.ttype in T.String for t in p.flatten())
+
+
+@pytest.mark.parametrize('payload', [
+    "'" + '\\' * 40000,
+    '"' + '\\' * 40000,
+    "'" + "\\'" * 40000,
+    '"' + '\\"' * 40000,
+    "'a " * 20000,
+])
+def test_string_literals_lex_in_linear_time(payload):
+    # CVE-2023-30608: each of these took from seconds to far longer before
+    # the fix, and well under a second after; the bound leaves room for slow
+    # interpreters.
+    start = time.time()
+    tokens = list(lexer.tokenize(payload))
+    assert time.time() - start < 5
+    assert ''.join(value for _, value in tokens) == payload
+
+
+@pytest.mark.parametrize('rx', keywords._QUOTED_LITERALS)
+def test_quoted_literal_match_is_the_regex_match(rx):
+    # The linear matcher must return exactly what the regex engine returns,
+    # here for every string of up to 7 quotes, backslashes and letters.
+    regex = re.compile(rx, keywords.FLAGS)
+    quote = rx[0]
+    for length in range(1, 8):
+        for chars in itertools.product((quote, '\\', 'a'), repeat=length):
+            text = ''.join(chars)
+            matcher = keywords._QuotedLiteralMatch(rx)
+            for pos in range(length):
+                ours = matcher(text, pos)
+                theirs = regex.match(text, pos)
+                assert (ours and ours.group()) == (theirs and theirs.group()), (
+                    text, pos)
+
+
+def test_split_quote_backslash():
+    # input used by the upstream fix for CVE-2023-30608
+    stmts = sqlparse.parse("select '\'; select '\'';")
+    assert len(stmts) == 2
+
+
+@pytest.mark.parametrize('quote, ttype', [
+    ("'", T.String.Single),
+    ('"', T.String.Symbol),
+])
+def test_parse_string_ending_in_escaped_backslash(quote, ttype):
+    # A literal ending in an escaped backslash must not swallow its
+    # closing quote (andialbrecht/sqlparse#814, which upstream's fix for
+    # CVE-2023-30608 introduced).
+    literal = quote + '\\\\' + quote
+    p = sqlparse.parse('SELECT {0}, {0}'.format(literal))[0]
+    tokens = [t for t in p.flatten() if not t.is_whitespace]
+    assert [t.value for t in tokens] == ['SELECT', literal, ',', literal]
+    assert tokens[1].ttype is ttype
+    assert tokens[3].ttype is ttype
+
+
+def test_parse_string_ending_in_literal_backslash():
+    # Where backslashes are not escapes, a literal can end in one; 0.3.1
+    # tokenizes it as a string, and so must the fix for CVE-2023-30608.
+    p = sqlparse.parse("SELECT 'C:\\dir\\' AS p, 1")[0]
+    tokens = [t for t in p.flatten() if not t.is_whitespace]
+    assert [t.value for t in tokens][:3] == ['SELECT', "'C:\\dir\\'", 'AS']
+    assert tokens[1].ttype is T.String.Single
+
+
+@pytest.mark.parametrize('s, ttype', [
+    ("'it''s'", T.String.Single),
+    (r"'x\'y'", T.String.Single),
+    (r"'a\\b'", T.String.Single),
+    ('"it""s"', T.String.Symbol),
+    (r'"x\"y"', T.String.Symbol),
+    (r'"a\\b"', T.String.Symbol),
+])
+def test_tokenize_string_escapes(s, ttype):
+    tokens = list(lexer.tokenize(s))
+    assert tokens == [(ttype, s)]
+
+
+def test_quoted_literal_results_do_not_leak_between_texts():
+    # The matcher caches its pass per text: another text, or the same text
+    # lexed again, must get its own answers.
+    assert not any(t in T.String for t, _ in lexer.tokenize("'\\"))
+    assert list(lexer.tokenize("'a'")) == [(T.String.Single, "'a'")]
+    s = "x '\\' 'y'"
+    assert list(lexer.tokenize(s)) == list(lexer.tokenize(s))
